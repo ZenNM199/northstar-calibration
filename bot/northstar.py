@@ -43,7 +43,56 @@ def log(msg: str) -> None:
     print(f"[{datetime.now(timezone.utc).isoformat(timespec='seconds')}] {msg}", flush=True)
 
 
+def http_json_curl(url: str, key: str | None, payload, timeout: int):
+    """curl transport for hosts where urllib's proxy CONNECT stalls.
+
+    Headers (including the API key) go through a mode-600 temp file,
+    never argv; the body goes through stdin.
+    """
+    import subprocess
+    import tempfile
+
+    lines = ["Accept: application/json", f"User-Agent: {USER_AGENT}"]
+    if payload is not None:
+        lines.append("Content-Type: application/json")
+    if key:
+        lines.append(f"Authorization: Bearer {key}")
+    fd, header_path = tempfile.mkstemp(prefix="northstar-headers-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+        cmd = ["curl", "-sS", "-m", str(timeout), "-H", f"@{header_path}",
+               "-w", "\n%{http_code}"]
+        if payload is not None:
+            cmd += ["-X", "POST", "--data-binary", "@-"]
+        cmd.append(url)
+        proc = subprocess.run(
+            cmd,
+            input=json.dumps(payload).encode() if payload is not None else None,
+            capture_output=True,
+            timeout=timeout + 10,
+        )
+    finally:
+        os.unlink(header_path)
+    if proc.returncode != 0:
+        raise urllib.error.URLError(proc.stderr.decode(errors="replace")[:200])
+    body, _, code = proc.stdout.rpartition(b"\n")
+    if int(code) >= 400:
+        raise RuntimeError(f"HTTP {code.decode()} {url.split('?')[0]}: {body[:300]!r}")
+    return json.loads(body.decode())
+
+
 def http_json(url: str, key: str | None = None, payload=None, timeout: int = 25):
+    if os.environ.get("TRANSPORT") == "curl":
+        attempts = 3 if payload is None else 1
+        for attempt in range(attempts):
+            try:
+                return http_json_curl(url, key, payload, timeout)
+            except (TimeoutError, urllib.error.URLError):
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(3)
     data = json.dumps(payload).encode() if payload is not None else None
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if data is not None:
