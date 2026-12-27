@@ -102,7 +102,8 @@ def market_snapshot(wanted: set[str]) -> dict[str, dict]:
     request per 100 markets instead of a CLOB book call per contract.
     """
     found: dict[str, dict] = {}
-    for offset in range(0, 3000, 100):
+    stale_pages = 0
+    for offset in range(0, 2000, 100):
         try:
             markets = http_json(
                 "https://gamma-api.polymarket.com/markets?active=true&closed=false"
@@ -114,6 +115,7 @@ def market_snapshot(wanted: set[str]) -> dict[str, dict]:
             break
         if not markets:
             break
+        before = len(found)
         for m in markets:
             tokens = m.get("clobTokenIds") or []
             if isinstance(tokens, str):
@@ -144,6 +146,11 @@ def market_snapshot(wanted: set[str]) -> dict[str, dict]:
                         "volume24": float(m.get("volume24hr") or 0),
                     }
         if wanted <= set(found):
+            break
+        # Listed contracts are liquid; once pages stop adding wanted
+        # symbols, deeper paging only burns time.
+        stale_pages = stale_pages + 1 if len(found) == before else 0
+        if stale_pages >= 3:
             break
     return found
 
@@ -197,7 +204,22 @@ def place_order(key: str, order: dict, dry: bool) -> None:
     if dry:
         log(f"DRY would place {json.dumps(order)}")
         return
-    resp = http_json(API + "/v1/orders", key, payload=order)
+    # client_order_id is the idempotency key, so one retry after a
+    # timeout cannot double-place the order. A refused or unreachable
+    # order is logged and skipped; the rest of the plan still runs and
+    # the next cycle re-plans from live positions.
+    try:
+        resp = http_json(API + "/v1/orders", key, payload=order, timeout=60)
+    except (TimeoutError, urllib.error.URLError) as exc:
+        log(f"order {order['client_order_id']} timed out ({exc}); retrying once")
+        try:
+            resp = http_json(API + "/v1/orders", key, payload=order, timeout=60)
+        except Exception as exc2:
+            log(f"order {order['client_order_id']} failed after retry: {exc2}")
+            return
+    except Exception as exc:
+        log(f"order {order['client_order_id']} refused: {exc}")
+        return
     o = resp.get("order", {}) if isinstance(resp, dict) else {}
     log(
         f"order {order['client_order_id']} {order['side']} {order['symbol']} "
