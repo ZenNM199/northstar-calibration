@@ -49,13 +49,22 @@ def http_json(url: str, key: str | None = None, payload=None, timeout: int = 25)
         headers["Content-Type"] = "application/json"
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    req = urllib.request.Request(url, data=data, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode())
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode(errors="replace")[:300]
-        raise RuntimeError(f"HTTP {exc.code} {url.split('?')[0]}: {body}") from exc
+    # Reads retry on transport timeouts (both APIs stall occasionally);
+    # writes never retry here -- order placement handles its own retry
+    # under its idempotency key.
+    attempts = 3 if data is None else 1
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode(errors="replace")[:300]
+            raise RuntimeError(f"HTTP {exc.code} {url.split('?')[0]}: {body}") from exc
+        except (TimeoutError, urllib.error.URLError):
+            if attempt == attempts - 1:
+                raise
+            time.sleep(3)
 
 
 class State:
