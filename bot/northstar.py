@@ -24,6 +24,7 @@ import math
 import os
 import re
 import sys
+import traceback
 import time
 import urllib.error
 import urllib.parse
@@ -326,7 +327,7 @@ def main() -> int:
         try:
             cycle(key, commit8, state, dry)
         except Exception as exc:
-            log(f"cycle error: {exc}")
+            log(f"cycle error: {exc!r}\n{traceback.format_exc(limit=3)}")
         if once:
             return 0
         time.sleep(poll)
