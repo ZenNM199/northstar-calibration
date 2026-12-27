@@ -3,7 +3,7 @@
 Runs on the entrant's own machine during the race window. Every order
 is a limit order tagged client_order_id "mf1.<commit8>.<n>" with a
 monotonic counter persisted across restarts, asset_class "prediction"
-only. Prices come from Polymarket's public gamma/CLOB APIs (predicted.gg
+only. Prices come from Polymarket's public gamma API (predicted.gg
 serves no quotes); the symbol mapping reproduces predicted.gg's naming
 from the market slug so each listed contract finds its public book.
 
@@ -64,14 +64,9 @@ class State:
     def __init__(self, path: str):
         self.path = path
         self.counter = 0
-        self.tokens: dict[str, dict] = {}
-        self.tokens_at = 0.0
         if os.path.exists(path):
             try:
-                doc = json.load(open(path))
-                self.counter = int(doc.get("counter", 0))
-                self.tokens = doc.get("tokens", {})
-                self.tokens_at = float(doc.get("tokens_at", 0))
+                self.counter = int(json.load(open(path)).get("counter", 0))
             except (OSError, ValueError):
                 log(f"state file unreadable, starting fresh: {path}")
 
@@ -79,10 +74,7 @@ class State:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         tmp = self.path + ".tmp"
         with open(tmp, "w") as fh:
-            json.dump(
-                {"counter": self.counter, "tokens": self.tokens, "tokens_at": self.tokens_at},
-                fh,
-            )
+            json.dump({"counter": self.counter}, fh)
         os.replace(tmp, self.path)
 
     def next_id(self, commit8: str) -> str:
@@ -101,18 +93,23 @@ def contract_symbol(slug: str, side: str, token: str) -> str:
     return name + suffix
 
 
-def refresh_tokens(state: State, wanted: set[str]) -> None:
-    """Map predicted.gg symbols to Polymarket token ids via gamma markets."""
-    if wanted <= set(state.tokens) and time.time() - state.tokens_at < 1800:
-        return
+def market_snapshot(wanted: set[str]) -> dict[str, dict]:
+    """Prices for every wanted symbol from Polymarket's gamma API.
+
+    One paging pass over the most-traded active markets yields, per
+    market, bestBid/bestAsk for the YES side; the NO book is the mirror
+    (NO bid = 1 - YES ask, NO ask = 1 - YES bid). This is one light
+    request per 100 markets instead of a CLOB book call per contract.
+    """
     found: dict[str, dict] = {}
     for offset in range(0, 3000, 100):
         try:
             markets = http_json(
                 "https://gamma-api.polymarket.com/markets?active=true&closed=false"
-                f"&order=volume24hr&ascending=false&limit=100&offset={offset}"
+                f"&order=volume24hr&ascending=false&limit=100&offset={offset}",
+                timeout=20,
             )
-        except Exception as exc:  # keep the old cache rather than trade blind
+        except Exception as exc:
             log(f"gamma page {offset} failed: {exc}")
             break
         if not markets:
@@ -126,54 +123,29 @@ def refresh_tokens(state: State, wanted: set[str]) -> None:
                     continue
             if not m.get("slug") or len(tokens) != 2:
                 continue
+            if m.get("bestBid") is None or m.get("bestAsk") is None:
+                continue
+            yes_bid, yes_ask = float(m["bestBid"]), float(m["bestAsk"])
+            ends = 0.0
+            if m.get("endDate"):
+                try:
+                    ends = datetime.fromisoformat(m["endDate"].replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    pass
+            sides = {"YES": (yes_bid, yes_ask), "NO": (1.0 - yes_ask, 1.0 - yes_bid)}
             for side, tok in zip(("YES", "NO"), tokens):
                 sym = contract_symbol(m["slug"], side, tok)
                 if sym in wanted:
-                    ends = 0.0
-                    if m.get("endDate"):
-                        try:
-                            ends = datetime.fromisoformat(
-                                m["endDate"].replace("Z", "+00:00")
-                            ).timestamp()
-                        except ValueError:
-                            pass
+                    bid, ask = sides[side]
                     found[sym] = {
-                        "token": tok,
+                        "bid": round(bid, 4),
+                        "ask": round(ask, 4),
                         "ends_at": ends,
                         "volume24": float(m.get("volume24hr") or 0),
                     }
         if wanted <= set(found):
             break
-    if found:
-        state.tokens.update(found)
-        state.tokens_at = time.time()
-        state.save()
-    log(f"token map: {len(state.tokens)} symbols known, {len(wanted & set(state.tokens))}/{len(wanted)} listed matched")
-
-
-def fetch_books(tokens: list[str]) -> dict[str, tuple[float, float]]:
-    books: dict[str, tuple[float, float]] = {}
-    for i in range(0, len(tokens), 25):
-        batch = tokens[i : i + 25]
-        for attempt in range(3):
-            try:
-                docs = http_json(
-                    "https://clob.polymarket.com/books",
-                    payload=[{"token_id": t} for t in batch],
-                )
-                break
-            except Exception as exc:
-                if attempt == 2:
-                    log(f"books batch failed: {exc}")
-                    docs = []
-                else:
-                    time.sleep(2)
-        for doc in docs:
-            bids = [float(l["price"]) for l in doc.get("bids") or []]
-            asks = [float(l["price"]) for l in doc.get("asks") or []]
-            if bids and asks:
-                books[doc["asset_id"]] = (max(bids), min(asks))
-    return books
+    return found
 
 
 def list_instruments(key: str) -> list[str]:
@@ -202,7 +174,7 @@ def account_equity(key: str) -> float:
     raise RuntimeError(f"no equity field in account response: {sorted(acct)}")
 
 
-def held_positions(key: str, books: dict, tokens: dict) -> dict[str, dict]:
+def held_positions(key: str, snapshot: dict) -> dict[str, dict]:
     doc = http_json(API + "/v1/positions", key)
     held = {}
     for item in doc.get("items", []):
@@ -210,13 +182,14 @@ def held_positions(key: str, books: dict, tokens: dict) -> dict[str, dict]:
         if qty <= 0:
             continue
         sym = item["symbol"]
-        mark = None
-        tok = tokens.get(sym, {}).get("token")
-        if tok in books:
-            mark = sum(books[tok]) / 2.0
+        snap = snapshot.get(sym)
+        if snap:
+            mark = (snap["bid"] + snap["ask"]) / 2.0
         elif item.get("mark_price") is not None:
             mark = float(item["mark_price"])
-        held[sym] = {"qty": qty, "qty_text": str(item.get("qty")), "value": qty * (mark or 0.0)}
+        else:
+            mark = 0.0
+        held[sym] = {"qty": qty, "qty_text": str(item.get("qty")), "value": qty * mark}
     return held
 
 
@@ -234,26 +207,20 @@ def place_order(key: str, order: dict, dry: bool) -> None:
 
 def cycle(key: str, commit8: str, state: State, dry: bool) -> None:
     symbols = list_instruments(key)
-    refresh_tokens(state, set(symbols))
-    known = [s for s in symbols if s in state.tokens]
-    books = fetch_books([state.tokens[s]["token"] for s in known])
-    candidates = []
-    for sym in known:
-        tok = state.tokens[sym]["token"]
-        if tok not in books:
-            continue
-        bid, ask = books[tok]
-        candidates.append(
-            strategy.Candidate(
-                symbol=sym,
-                bid=bid,
-                ask=ask,
-                ends_at=state.tokens[sym].get("ends_at", 0.0),
-                volume24=state.tokens[sym].get("volume24", 0.0),
-            )
+    snapshot = market_snapshot(set(symbols))
+    log(f"snapshot: {len(snapshot)}/{len(symbols)} listed symbols priced")
+    candidates = [
+        strategy.Candidate(
+            symbol=sym,
+            bid=snap["bid"],
+            ask=snap["ask"],
+            ends_at=snap["ends_at"],
+            volume24=snap["volume24"],
         )
+        for sym, snap in snapshot.items()
+    ]
     equity = account_equity(key)
-    held = held_positions(key, books, state.tokens)
+    held = held_positions(key, snapshot)
     held_value = {s: h["value"] for s, h in held.items()}
     log(
         f"equity ${equity:,.2f} held {len(held)} (${sum(held_value.values()):,.2f}) "
